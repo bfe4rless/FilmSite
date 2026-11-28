@@ -44,7 +44,7 @@ const PROVIDERS = [
       type === 'tv'
         ? `https://zxcstream.com/watch/tv/${id}/${season || 1}/${episode || 1}`
         : `https://zxcstream.com/details/movie/${id}`,
-  },,
+  },
   {
     name: 'vidlink',
     url: ({ type, id, season, episode }) =>
@@ -219,7 +219,7 @@ async function attempt(page, url, media) {
 
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 })
 
-  const deadline = Date.now() + 17000
+  const deadline = Date.now() + 10000
   let clicked = false
   while (Date.now() < deadline && media.length === 0) {
     await sleep(400)
