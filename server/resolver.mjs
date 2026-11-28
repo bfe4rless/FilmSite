@@ -1,13 +1,16 @@
-import fs from 'node:fs'
+﻿import fs from 'node:fs'
 
 /**
  * Stream resolver.
  *
- * The provider refuses to be embedded safely (sandbox detected, CSP breaks it, and its
- * origin blocks the wisp tunnel), but it still has to hand a playable URL to a <video>
- * element. So we drive it in a headless browser on the server, watch the network, and take
- * that URL. The client then plays the file directly: no iframe, no third-party scripts, no
- * pop-unders, and the video bytes never touch this server.
+ * The providers refuse to be embedded safely (sandbox detected, CSP breaks them, tunnels
+ * blocked), but each still hands a playable URL to a <video> element. So we drive the page
+ * in a headless browser on the server and take that URL. The client then plays the file
+ * directly: no iframe, no third-party scripts, no pop-unders, and the video bytes never
+ * touch this server.
+ *
+ * Providers are tried in order because they do not all serve the same networks: vidstuck's
+ * front end is refused by datacenter IPs, while vidlink and vidy hand the file over.
  */
 
 const CHROME_CANDIDATES = [
@@ -33,6 +36,30 @@ const MAX_CONCURRENT = Number(process.env.RESOLVE_CONCURRENCY || 2)
 
 let browserPromise = null
 let puppeteer = null
+
+const PROVIDERS = [
+  {
+    name: 'zxcstream',
+    url: ({ type, id, season, episode }) =>
+      type === 'tv'
+        ? `https://zxcstream.com/watch/tv/${id}/${season || 1}/${episode || 1}`
+        : `https://zxcstream.com/details/movie/${id}`,
+  },,
+  {
+    name: 'vidlink',
+    url: ({ type, id, season, episode }) =>
+      type === 'tv'
+        ? `https://vidlink.pro/tv/${id}/${season || 1}/${episode || 1}`
+        : `https://vidlink.pro/movie/${id}`,
+  },
+  {
+    name: 'vidy',
+    url: ({ type, id, season, episode }) =>
+      type === 'tv'
+        ? `https://vidy.st/tv/${id}/${season || 1}/${episode || 1}`
+        : `https://vidy.st/movie/${id}`,
+  },
+]
 
 function executable() {
   return CHROME_CANDIDATES.find((p) => {
@@ -69,7 +96,7 @@ async function getBrowser() {
   }
 
   if (!puppeteer) {
-    // Resolved at runtime so the bundler does not try to include an optional package.
+    // Resolved at runtime so a bundler does not try to include an optional package.
     const optional = 'puppeteer'
     puppeteer = await import(optional).catch(() => null)
 
@@ -125,29 +152,87 @@ async function withSlot(fn) {
   }
 }
 
-function playerUrl({ type, id, season, episode }) {
-  // Their own routes are the reliable entry point. Going in through vidstuck.cc/embed made
-  // the request pass a backend that is frequently rate limited.
-  if (type === 'tv') {
-    return `https://zxcstream.com/watch/tv/${id}/${season || 1}/${episode || 1}`
-  }
-  return `https://zxcstream.com/details/movie/${id}`
-}
-
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** A link is only useful if it serves bytes outside the player session. */
+async function playable(url) {
+  try {
+    const res = await fetch(url, { headers: { range: 'bytes=0-1024' } })
+    return res.status === 200 || res.status === 206
+  } catch {
+    return false
+  }
+}
 
 async function snapshot(page) {
   try {
     return await page.evaluate(() => ({
       title: document.title,
-      text: (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 140),
+      text: (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 120),
       buttons: [...document.querySelectorAll('button, [role="button"]')]
         .map((el) => (el.textContent || '').trim())
         .filter(Boolean)
-        .slice(0, 6),
+        .slice(0, 5),
     }))
   } catch {
     return { title: '?', text: '?', buttons: [] }
+  }
+}
+
+async function clickByText(page, pattern) {
+  for (const frame of page.frames()) {
+    try {
+      const hit = await frame.evaluate((source) => {
+        const re = new RegExp(source, 'i')
+        const nodes = [...document.querySelectorAll('button, [role="button"], a, .play')]
+        const node = nodes.find((el) => re.test((el.textContent || '').trim().slice(0, 40)))
+        if (!node) return false
+        node.scrollIntoView({ block: 'center' })
+        node.click()
+        return true
+      }, pattern)
+      if (hit) return true
+    } catch {
+      /* frame detached */
+    }
+  }
+  return false
+}
+
+async function attempt(page, url, media) {
+  page.removeAllListeners('request')
+  page.removeAllListeners('response')
+
+  page.on('request', (request) => {
+    const target = request.url()
+    if (!MEDIA_RE.test(target)) return
+    if (/manifest\.webmanifest/i.test(target)) return
+    if (!media.includes(target)) media.push(target)
+  })
+
+  page.on('response', (response) => {
+    const type = (response.headers()['content-type'] || '').toLowerCase()
+    if (!/^video\/|mpegurl/.test(type)) return
+    const target = response.url()
+    if (!media.includes(target)) media.push(target)
+  })
+
+  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 })
+
+  const deadline = Date.now() + 17000
+  let clicked = false
+  while (Date.now() < deadline && media.length === 0) {
+    await sleep(400)
+    if (media.length) break
+
+    if (!clicked && Date.now() > deadline - 13000) {
+      clicked = true
+      await clickByText(page, 'play')
+      await clickByText(page, 'main server')
+    } else if (clicked) {
+      await clickByText(page, 'play now')
+      await clickByText(page, 'andromeda')
+    }
   }
 }
 
@@ -156,75 +241,30 @@ async function resolveOnce(target) {
   const page = await browser.newPage()
   await page.setViewport({ width: 1280, height: 800 })
 
-  const found = []
-
-  page.on('request', (request) => {
-    const url = request.url()
-    if (!MEDIA_RE.test(url)) return
-    if (/manifest\.webmanifest/i.test(url)) return
-    if (!found.includes(url)) found.push(url)
-  })
-
-  // Some CDNs serve video with no file extension, so the content type is checked too.
-  page.on('response', (response) => {
-    const type = (response.headers()['content-type'] || '').toLowerCase()
-    if (!/^video\/|mpegurl/.test(type)) return
-    const url = response.url()
-    if (!found.includes(url)) found.push(url)
-  })
-
-  const clickByText = async (pattern) => {
-    for (const frame of page.frames()) {
-      try {
-        const hit = await frame.evaluate((source) => {
-          const re = new RegExp(source, 'i')
-          const nodes = [...document.querySelectorAll('button, [role="button"], a, div[class*="server"]')]
-          const node = nodes.find((el) => re.test((el.textContent || '').trim().slice(0, 40)))
-          if (!node) return false
-          node.scrollIntoView({ block: 'center' })
-          node.click()
-          return true
-        }, pattern)
-        if (hit) return true
-      } catch {
-        /* frame detached */
-      }
-    }
-    return false
-  }
+  const tried = []
 
   try {
-    await page.goto(playerUrl(target), { waitUntil: 'domcontentloaded', timeout: 25000 })
-
-    // Wait for the play control instead of burning fixed sleeps.
-    let clickedPlay = false
-    for (let i = 0; i < 30 && !clickedPlay && found.length === 0; i++) {
-      clickedPlay = await clickByText('play now')
-      if (!clickedPlay) await sleep(300)
-    }
-
-    // Poll for media; nudge the server list every couple of seconds.
-    const deadline = Date.now() + 22000
-    let nudgeAt = Date.now()
-    while (Date.now() < deadline && found.length === 0) {
-      await sleep(250)
-      if (found.length) break
-      if (Date.now() >= nudgeAt) {
-        await clickByText('main server')
-        await clickByText('andromeda')
-        nudgeAt = Date.now() + 2500
+    for (const provider of PROVIDERS) {
+      const media = []
+      const url = provider.url(target)
+      try {
+        await attempt(page, url, media)
+      } catch (error) {
+        tried.push(`${provider.name}: ${error.message.slice(0, 50)}`)
+        continue
       }
+      if (media.length) {
+        if (await playable(media[0])) return media[0]
+        tried.push(`${provider.name}: link refused (${new URL(media[0]).host})`)
+        continue
+      }
+      tried.push(`${provider.name}: none`)
     }
 
-    if (!found.length) {
-      const info = await snapshot(page)
-      const frames = page.frames().length
-      throw new Error(
-        `no playable URL (title="${info.title}", buttons=[${info.buttons.join('|')}], frames=${frames}, text="${info.text}")`,
-      )
-    }
-
-    return found[0]
+    const info = await snapshot(page)
+    throw new Error(
+      `no playable URL (tried ${tried.join(' | ')}; last title="${info.title}", buttons=[${info.buttons.join('|')}])`,
+    )
   } finally {
     await page.close().catch(() => {})
   }
@@ -254,5 +294,6 @@ export function resolverStatus() {
     cached: cache.size,
     busy: running,
     queued: queue.length,
+    providers: PROVIDERS.map((provider) => provider.name),
   }
 }
