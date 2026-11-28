@@ -47,8 +47,7 @@ function executable() {
 async function getBrowser() {
   if (browserPromise) return browserPromise
 
-  // Serverless (Vercel / Lambda): the platform has no system browser, so use the packaged
-  // Chromium build meant for it.
+  // Serverless (Vercel / Lambda): no system browser, use the packaged Chromium build.
   if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
     const chromium = (await import('@sparticuz/chromium')).default
     const core = await import('puppeteer-core')
@@ -69,12 +68,11 @@ async function getBrowser() {
     return browserPromise
   }
 
-  // Full `puppeteer` (which downloads its own Chrome) is preferred on a server; locally we
-  // fall back to puppeteer-core with a system browser.
   if (!puppeteer) {
     // Resolved at runtime so the bundler does not try to include an optional package.
     const optional = 'puppeteer'
     puppeteer = await import(optional).catch(() => null)
+
     if (puppeteer) {
       browserPromise = puppeteer
         .launch({
@@ -129,8 +127,7 @@ async function withSlot(fn) {
 
 function playerUrl({ type, id, season, episode }) {
   // Their own routes are the reliable entry point. Going in through vidstuck.cc/embed made
-  // the request pass a backend that is frequently rate limited, which is what produced
-  // "provider showed a different title" and "no playable URL".
+  // the request pass a backend that is frequently rate limited.
   if (type === 'tv') {
     return `https://zxcstream.com/watch/tv/${id}/${season || 1}/${episode || 1}`
   }
@@ -138,6 +135,21 @@ function playerUrl({ type, id, season, episode }) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function snapshot(page) {
+  try {
+    return await page.evaluate(() => ({
+      title: document.title,
+      text: (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 140),
+      buttons: [...document.querySelectorAll('button, [role="button"]')]
+        .map((el) => (el.textContent || '').trim())
+        .filter(Boolean)
+        .slice(0, 6),
+    }))
+  } catch {
+    return { title: '?', text: '?', buttons: [] }
+  }
+}
 
 async function resolveOnce(target) {
   const browser = await getBrowser()
@@ -166,8 +178,8 @@ async function resolveOnce(target) {
       try {
         const hit = await frame.evaluate((source) => {
           const re = new RegExp(source, 'i')
-          const nodes = [...document.querySelectorAll('button, [role="button"], a')]
-          const node = nodes.find((el) => re.test((el.textContent || '').trim()))
+          const nodes = [...document.querySelectorAll('button, [role="button"], a, div[class*="server"]')]
+          const node = nodes.find((el) => re.test((el.textContent || '').trim().slice(0, 40)))
           if (!node) return false
           node.scrollIntoView({ block: 'center' })
           node.click()
@@ -182,47 +194,34 @@ async function resolveOnce(target) {
   }
 
   try {
-    await page.goto(playerUrl(target), { waitUntil: 'domcontentloaded', timeout: 45000 })
+    await page.goto(playerUrl(target), { waitUntil: 'domcontentloaded', timeout: 25000 })
 
-    // "Play Now" first; a named server only if nothing plays. Reaching for a backup mirror
-    // early sends the resolver down a dead source.
-    for (let round = 0; round < 6 && found.length === 0; round++) {
-      await clickByText('play now')
-      await sleep(2000)
-    }
-    for (let round = 0; round < 4 && found.length === 0; round++) {
-      await clickByText('main server')
-      await clickByText('andromeda')
-      await sleep(2500)
-    }
-    for (let round = 0; round < 3 && found.length === 0; round++) {
-      await clickByText('backup')
-      await sleep(2500)
+    // Wait for the play control instead of burning fixed sleeps.
+    let clickedPlay = false
+    for (let i = 0; i < 30 && !clickedPlay && found.length === 0; i++) {
+      clickedPlay = await clickByText('play now')
+      if (!clickedPlay) await sleep(300)
     }
 
-    // Give late media requests a moment (some players start after a spinner).
-    for (let i = 0; i < 25 && found.length === 0; i++) await sleep(1000)
-
-    if (!found.length) throw new Error('no playable URL was requested')
-
-    // The provider has been seen serving a different title for a given TMDB id. Text is a
-    // weak signal (some builds render the title as an image), so log it rather than refuse.
-    if (target.title) {
-      try {
-        const seen = (await page.evaluate(() => document.body.innerText || ''))
-          .toLowerCase()
-          .replace(/[^a-z0-9 ]+/g, ' ')
-        const wanted = target.title
-          .toLowerCase()
-          .replace(/[^a-z0-9 ]+/g, ' ')
-          .split(' ')
-          .filter((word) => word.length >= 4)
-        if (wanted.length && !wanted.some((word) => seen.includes(word))) {
-          console.warn(`[resolve] title check inconclusive (wanted "${target.title}")`)
-        }
-      } catch {
-        /* page navigated away */
+    // Poll for media; nudge the server list every couple of seconds.
+    const deadline = Date.now() + 22000
+    let nudgeAt = Date.now()
+    while (Date.now() < deadline && found.length === 0) {
+      await sleep(250)
+      if (found.length) break
+      if (Date.now() >= nudgeAt) {
+        await clickByText('main server')
+        await clickByText('andromeda')
+        nudgeAt = Date.now() + 2500
       }
+    }
+
+    if (!found.length) {
+      const info = await snapshot(page)
+      const frames = page.frames().length
+      throw new Error(
+        `no playable URL (title="${info.title}", buttons=[${info.buttons.join('|')}], frames=${frames}, text="${info.text}")`,
+      )
     }
 
     return found[0]
