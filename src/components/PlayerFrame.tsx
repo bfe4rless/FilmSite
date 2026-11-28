@@ -269,7 +269,9 @@ export interface PlayerFrameProps {
  * iframe, which the guard covers.
  */
 export function PlayerFrame(props: PlayerFrameProps) {
-  if (props.server === 'vidstuck') {
+  const [embedFallback, setEmbedFallback] = useState(false)
+
+  if (props.server === 'vidstuck' && !embedFallback) {
     return (
       <NativePlayer
         media={props.media}
@@ -278,6 +280,7 @@ export function PlayerFrame(props: PlayerFrameProps) {
         season={props.season}
         episode={props.episode}
         onFailed={noop}
+        onFallback={() => setEmbedFallback(true)}
       />
     )
   }
