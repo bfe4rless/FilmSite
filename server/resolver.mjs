@@ -446,16 +446,19 @@ async function resolveOnce(target) {
 
       const language = (await audioLanguage(media[0])).toLowerCase()
 
-      // Explicit English wins straight away.
-      if (language === 'en' || language === 'eng' || language.startsWith('en-')) {
+      // Explicit English, or no declared language at all: take it. Accepting
+      // untagged audio keeps playback on the direct-MP4 provider, which is the
+      // transport this hardware actually decodes audio from; the HLS providers
+      // are the ones that came back silent.
+      if (
+        !language ||
+        language === 'und' ||
+        language === 'unk' ||
+        language === 'en' ||
+        language === 'eng' ||
+        language.startsWith('en-')
+      ) {
         return media[0]
-      }
-
-      // Untagged: probably fine, but keep looking for a declared English track.
-      if (!language || language === 'und' || language === 'unk') {
-        if (!untagged) untagged = media[0]
-        tried.push(`${provider.name}: ${language || 'untagged'} audio`)
-        continue
       }
 
       // Declared something else: last resort only.
