@@ -42,58 +42,54 @@ let browserPromise = null
 let puppeteer = null
 
 /**
- * Order matters: the first provider that hands over a playable, English link
- * wins.
+ * Providers, and the order they're tried in.
  *
- * STREAM_PREFERENCE=reliable (default) tries the embed player first, then the
- * fixed-quality MP4 provider; STREAM_PREFERENCE=quality tries the providers
- * that serve 1080p HLS first. Either way a candidate is skipped unless its
- * audio track is English or untagged.
+ * The first one that hands over a playable, English link wins. Order is
+ * configurable with PROVIDER_ORDER (comma list of names), so a host can put a
+ * reachable provider first without touching the code:
  *
- * The embed is the vidstuck player: /embed/movie/{id} and
- * /embed/tv/{id}/{season}/{episode}, with the same query parameters. Override
- * the host with EMBED_BASE when a mirror is reachable.
+ *   PROVIDER_ORDER=zxcstream,vidstuck,vidlink,vidy
+ *
+ * STREAM_PREFERENCE still sets the defaults: reliable (working MP4 first),
+ * embed (vidstuck/0vidads first), quality (1080p HLS first).
  */
 const EMBED_BASE = (process.env.EMBED_BASE || 'https://0vidads.top').replace(/\/+$/, '')
 const EMBED_BRANDING = process.env.EMBED_BRANDING || 'TroasFilms'
 
-const PROVIDERS_RELIABLE = [
-  {
+const PROVIDERS = {
+  vidstuck: {
     name: 'vidstuck',
     url: ({ type, id, season, episode }) =>
       type === 'tv'
         ? `${EMBED_BASE}/embed/tv/${id}/${season || 1}/${episode || 1}?branding=${EMBED_BRANDING}&loading=2&back=true`
         : `${EMBED_BASE}/embed/movie/${id}?branding=${EMBED_BRANDING}&loading=2&back=true`,
   },
-  {
+  zxcstream: {
     name: 'zxcstream',
     url: ({ type, id, season, episode }) =>
       type === 'tv'
         ? `https://zxcstream.com/watch/tv/${id}/${season || 1}/${episode || 1}`
         : `https://zxcstream.com/details/movie/${id}`,
   },
-  {
+  vidlink: {
     name: 'vidlink',
     url: ({ type, id, season, episode }) =>
       type === 'tv'
         ? `https://vidlink.pro/tv/${id}/${season || 1}/${episode || 1}`
         : `https://vidlink.pro/movie/${id}`,
   },
-  {
+  vidy: {
     name: 'vidy',
     url: ({ type, id, season, episode }) =>
       type === 'tv'
         ? `https://vidy.st/tv/${id}/${season || 1}/${episode || 1}`
         : `https://vidy.st/movie/${id}`,
   },
-]
+}
 
-const PROVIDERS_QUALITY = [
-  PROVIDERS_RELIABLE[3],
-  PROVIDERS_RELIABLE[2],
-  PROVIDERS_RELIABLE[1],
-  PROVIDERS_RELIABLE[0],
-]
+const ORDER_DEFAULT = ['zxcstream', 'vidstuck', 'vidlink', 'vidy']
+const ORDER_QUALITY = ['vidy', 'vidlink', 'zxcstream', 'vidstuck']
+const ORDER_EMBED = ['vidstuck', 'zxcstream', 'vidlink', 'vidy']
 
 const PREFERENCE = (process.env.STREAM_PREFERENCE || 'reliable').toLowerCase()
 
@@ -102,10 +98,22 @@ function providersInOrder() {
   if (process.env.PROVIDER_URL) {
     return [{ name: 'probe', url: () => process.env.PROVIDER_URL }]
   }
-  return PREFERENCE === 'quality' ? PROVIDERS_QUALITY : PROVIDERS_RELIABLE
+
+  const custom = (process.env.PROVIDER_ORDER || '')
+    .split(',')
+    .map((name) => name.trim())
+    .filter(Boolean)
+  if (custom.length) return custom.map((name) => PROVIDERS[name]).filter(Boolean)
+
+  const order =
+    PREFERENCE === 'quality' ? ORDER_QUALITY : PREFERENCE === 'embed' ? ORDER_EMBED : ORDER_DEFAULT
+  return order.map((name) => PROVIDERS[name]).filter(Boolean)
 }
 
-const PROVIDERS = PROVIDERS_RELIABLE
+/** How long each provider gets. Short budgets keep a dead host from eating the
+ *  whole request on a small instance behind a proxy. */
+const GOTO_TIMEOUT = Number(process.env.GOTO_TIMEOUT_MS || 15000)
+const MEDIA_WAIT = Number(process.env.MEDIA_WAIT_MS || 7000)
 
 /** Audio language of a media URL, read from the container header only. */
 async function audioLanguage(url) {
@@ -350,9 +358,9 @@ async function attempt(page, url, media) {
     if (!media.includes(target)) media.push(target)
   })
 
-  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 })
+  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: GOTO_TIMEOUT })
 
-  const deadline = Date.now() + 10000
+  const deadline = Date.now() + MEDIA_WAIT
   let clicked = false
   while (Date.now() < deadline && media.length === 0) {
     await sleep(400)
@@ -390,7 +398,11 @@ async function hostReachable(target) {
   try {
     const res = await fetch(target, { redirect: 'follow', signal: AbortSignal.timeout(6000) })
     const landed = new URL(res.url).host
-    ok = landed === host && res.status < 500
+    // Same site, allowing a www. prefix: providers redirect to www constantly.
+    // A filter's warning page lands somewhere else entirely, which is the case
+    // this check exists to catch.
+    const strip = (value) => value.replace(/^www\./, '')
+    ok = strip(landed) === strip(host) && res.status < 500
   } catch {
     ok = false
   }
