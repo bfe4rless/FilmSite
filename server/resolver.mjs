@@ -1,4 +1,8 @@
-﻿import fs from 'node:fs'
+import fs from 'node:fs'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+
+const run = promisify(execFile)
 
 /**
  * Stream resolver.
@@ -37,7 +41,30 @@ const MAX_CONCURRENT = Number(process.env.RESOLVE_CONCURRENCY || 2)
 let browserPromise = null
 let puppeteer = null
 
-const PROVIDERS = [
+/**
+ * Order matters: the first provider that hands over a playable, English link
+ * wins.
+ *
+ * STREAM_PREFERENCE=reliable (default) tries the embed player first, then the
+ * fixed-quality MP4 provider; STREAM_PREFERENCE=quality tries the providers
+ * that serve 1080p HLS first. Either way a candidate is skipped unless its
+ * audio track is English or untagged.
+ *
+ * The embed is the vidstuck player: /embed/movie/{id} and
+ * /embed/tv/{id}/{season}/{episode}, with the same query parameters. Override
+ * the host with EMBED_BASE when a mirror is reachable.
+ */
+const EMBED_BASE = (process.env.EMBED_BASE || 'https://0vidads.top').replace(/\/+$/, '')
+const EMBED_BRANDING = process.env.EMBED_BRANDING || 'TroasFilms'
+
+const PROVIDERS_RELIABLE = [
+  {
+    name: 'vidstuck',
+    url: ({ type, id, season, episode }) =>
+      type === 'tv'
+        ? `${EMBED_BASE}/embed/tv/${id}/${season || 1}/${episode || 1}?branding=${EMBED_BRANDING}&loading=2&back=true`
+        : `${EMBED_BASE}/embed/movie/${id}?branding=${EMBED_BRANDING}&loading=2&back=true`,
+  },
   {
     name: 'zxcstream',
     url: ({ type, id, season, episode }) =>
@@ -61,6 +88,64 @@ const PROVIDERS = [
   },
 ]
 
+const PROVIDERS_QUALITY = [
+  PROVIDERS_RELIABLE[3],
+  PROVIDERS_RELIABLE[2],
+  PROVIDERS_RELIABLE[1],
+  PROVIDERS_RELIABLE[0],
+]
+
+const PREFERENCE = (process.env.STREAM_PREFERENCE || 'reliable').toLowerCase()
+
+function providersInOrder() {
+  // Single-provider override, used when testing a new embed by hand.
+  if (process.env.PROVIDER_URL) {
+    return [{ name: 'probe', url: () => process.env.PROVIDER_URL }]
+  }
+  return PREFERENCE === 'quality' ? PROVIDERS_QUALITY : PROVIDERS_RELIABLE
+}
+
+const PROVIDERS = PROVIDERS_RELIABLE
+
+/** Audio language of a media URL, read from the container header only. */
+async function audioLanguage(url) {
+  const headers = []
+  const referer = refererFor(url)
+  if (referer) headers.push('-headers', `Referer: ${referer}\r\n`)
+  try {
+    const { stdout } = await run(
+      'ffprobe',
+      [
+        ...headers,
+        '-v', 'error',
+        '-select_streams', 'a:0',
+        '-show_entries', 'stream=codec_name:stream_tags=language',
+        '-of', 'json',
+        url,
+      ],
+      { timeout: 20000, windowsHide: true },
+    )
+    const stream = JSON.parse(stdout).streams?.[0]
+    return (stream?.tags?.language || '').toLowerCase()
+  } catch {
+    // No ffprobe, or the CDN refused the probe: treat as unknown, not foreign.
+    return ''
+  }
+}
+
+function isEnglish(language) {
+  if (!language) return true
+  if (language === 'und' || language === 'unk') return true
+  return language === 'en' || language.startsWith('en-') || language === 'eng'
+}
+
+export function languageRank(language) {
+  const l = (language || '').toLowerCase()
+  if (l === 'en' || l === 'eng' || l.startsWith('en-')) return 2
+  if (!l || l === 'und' || l === 'unk') return 1
+  return 0
+}
+
 function executable() {
   return CHROME_CANDIDATES.find((p) => {
     try {
@@ -73,6 +158,22 @@ function executable() {
 
 async function getBrowser() {
   if (browserPromise) return browserPromise
+
+  // Remote browser (Browser Forest and friends): connect over WebSocket
+  // instead of launching a local Chromium. Keeps the Node host tiny.
+  const endpoint = process.env.BROWSER_WS_ENDPOINT
+  if (endpoint) {
+    const core = await import('puppeteer-core')
+    browserPromise = core
+      .connect({ browserWSEndpoint: endpoint })
+      .then((browser) => {
+        browser.on('disconnected', () => {
+          browserPromise = null
+        })
+        return browser
+      })
+    return browserPromise
+  }
 
   // Serverless (Vercel / Lambda): no system browser, use the packaged Chromium build.
   if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
@@ -104,7 +205,7 @@ async function getBrowser() {
       browserPromise = puppeteer
         .launch({
           headless: true,
-          args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--mute-audio'],
+          args: launchArgs(),
         })
         .then((browser) => {
           browser.on('disconnected', () => {
@@ -126,7 +227,7 @@ async function getBrowser() {
     .launch({
       executablePath: path,
       headless: true,
-      args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--mute-audio'],
+      args: launchArgs(),
     })
     .then((browser) => {
       browser.on('disconnected', () => {
@@ -152,12 +253,44 @@ async function withSlot(fn) {
   }
 }
 
+/**
+ * Chromium flags. The defaults suit a desktop; a 1 GB container needs fewer
+ * renderer processes, which CHROME_ARGS can add without touching this file.
+ */
+function launchArgs() {
+  const base = ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--mute-audio']
+  const extra = (process.env.CHROME_ARGS || '').trim()
+  return extra ? base.concat(extra.split(/\s+/)) : base
+}
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * Some CDNs refuse a request unless it carries a Referer from the player's own
+ * site, which a <video> element (and a Roku) cannot produce. The proxy in
+ * server/index.mjs sets it; this map lets the capability check below see the
+ * same result the proxy would.
+ */
+const REFERER_HOSTS = {
+  'moon.goldenkite.top': 'https://vidy.st/',
+  'limesail.top': 'https://vidy.st/',
+  'surge.flooderrr.store': 'https://vidlink.pro/',
+}
+
+export function refererFor(url) {
+  try {
+    return REFERER_HOSTS[new URL(url).host] || ''
+  } catch {
+    return ''
+  }
+}
 
 /** A link is only useful if it serves bytes outside the player session. */
 async function playable(url) {
   try {
-    const res = await fetch(url, { headers: { range: 'bytes=0-1024' } })
+    const headers = { range: 'bytes=0-1024' }
+    const referer = refererFor(url)
+    if (referer) headers.referer = referer
+    const res = await fetch(url, { headers })
     return res.status === 200 || res.status === 206
   } catch {
     return false
@@ -236,30 +369,90 @@ async function attempt(page, url, media) {
   }
 }
 
+const reachability = new Map()
+
+/**
+ * Cheap liveness check before driving a browser at a provider. Catches dead
+ * hosts and DNS-level interceptions (a filter that redirects to its own
+ * warning page) in a second instead of ten.
+ */
+async function hostReachable(target) {
+  let host
+  try {
+    host = new URL(target).host
+  } catch {
+    return false
+  }
+  const hit = reachability.get(host)
+  if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.ok
+
+  let ok = false
+  try {
+    const res = await fetch(target, { redirect: 'follow', signal: AbortSignal.timeout(6000) })
+    const landed = new URL(res.url).host
+    ok = landed === host && res.status < 500
+  } catch {
+    ok = false
+  }
+  reachability.set(host, { ok, at: Date.now() })
+  return ok
+}
+
 async function resolveOnce(target) {
   const browser = await getBrowser()
   const page = await browser.newPage()
   await page.setViewport({ width: 1280, height: 800 })
 
   const tried = []
+  let untagged = ''
+  let fallback = ''
 
   try {
-    for (const provider of PROVIDERS) {
+    for (const provider of providersInOrder()) {
       const media = []
       const url = provider.url(target)
+
+      if (!(await hostReachable(url))) {
+        tried.push(`${provider.name}: host unreachable`)
+        continue
+      }
+
       try {
         await attempt(page, url, media)
       } catch (error) {
         tried.push(`${provider.name}: ${error.message.slice(0, 50)}`)
         continue
       }
-      if (media.length) {
-        if (await playable(media[0])) return media[0]
+      if (!media.length) {
+        tried.push(`${provider.name}: none`)
+        continue
+      }
+      if (!(await playable(media[0]))) {
         tried.push(`${provider.name}: link refused (${new URL(media[0]).host})`)
         continue
       }
-      tried.push(`${provider.name}: none`)
+
+      const language = (await audioLanguage(media[0])).toLowerCase()
+
+      // Explicit English wins straight away.
+      if (language === 'en' || language === 'eng' || language.startsWith('en-')) {
+        return media[0]
+      }
+
+      // Untagged: probably fine, but keep looking for a declared English track.
+      if (!language || language === 'und' || language === 'unk') {
+        if (!untagged) untagged = media[0]
+        tried.push(`${provider.name}: ${language || 'untagged'} audio`)
+        continue
+      }
+
+      // Declared something else: last resort only.
+      if (!fallback) fallback = media[0]
+      tried.push(`${provider.name}: ${language} audio`)
     }
+
+    if (untagged) return untagged
+    if (fallback) return fallback
 
     const info = await snapshot(page)
     throw new Error(
@@ -294,6 +487,7 @@ export function resolverStatus() {
     cached: cache.size,
     busy: running,
     queued: queue.length,
-    providers: PROVIDERS.map((provider) => provider.name),
+    preference: PREFERENCE,
+    providers: providersInOrder().map((provider) => provider.name),
   }
 }
