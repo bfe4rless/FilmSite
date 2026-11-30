@@ -94,6 +94,7 @@ app.get('/api/resolve', async (req, res) => {
   const season = Number(req.query.season || 1)
   const episode = Number(req.query.episode || 1)
   const title = typeof req.query.title === 'string' ? req.query.title.slice(0, 120) : undefined
+  const prefer = req.query.prefer === 'mp4' ? 'mp4' : undefined
 
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ ok: false, error: 'bad id' })
@@ -101,7 +102,7 @@ app.get('/api/resolve', async (req, res) => {
   }
 
   try {
-    const url = await resolveStream({ type, id, season, episode, title })
+    const url = await resolveStream({ type, id, season, episode, title, prefer })
     // The higher-quality providers (vidy, vidlink) only serve bytes when the
     // request carries a Referer, which a <video> element cannot send. Route
     // those through /api/hls, which can.

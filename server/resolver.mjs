@@ -93,10 +93,16 @@ const ORDER_EMBED = ['vidstuck', 'zxcstream', 'vidlink', 'vidy']
 
 const PREFERENCE = (process.env.STREAM_PREFERENCE || 'reliable').toLowerCase()
 
-function providersInOrder() {
+function providersInOrder(prefer) {
   // Single-provider override, used when testing a new embed by hand.
   if (process.env.PROVIDER_URL) {
     return [{ name: 'probe', url: () => process.env.PROVIDER_URL }]
+  }
+
+  // prefer=mp4: only providers that hand back a plain MP4 file. Used by the
+  // player when a stream turned out to have no decodable audio.
+  if (prefer === 'mp4') {
+    return [PROVIDERS.zxcstream, PROVIDERS.vidstuck]
   }
 
   const custom = (process.env.PROVIDER_ORDER || '')
@@ -418,9 +424,10 @@ async function resolveOnce(target) {
   const tried = []
   let untagged = ''
   let fallback = ''
+  const wantMp4 = target.prefer === 'mp4'
 
   try {
-    for (const provider of providersInOrder()) {
+    for (const provider of providersInOrder(target.prefer)) {
       const media = []
       const url = provider.url(target)
 
@@ -437,6 +444,10 @@ async function resolveOnce(target) {
       }
       if (!media.length) {
         tried.push(`${provider.name}: none`)
+        continue
+      }
+      if (wantMp4 && /\.m3u8(\?|$)/i.test(media[0])) {
+        tried.push(`${provider.name}: hls skipped`)
         continue
       }
       if (!(await playable(media[0]))) {
@@ -503,6 +514,6 @@ export function resolverStatus() {
     busy: running,
     queued: queue.length,
     preference: PREFERENCE,
-    providers: providersInOrder().map((provider) => provider.name),
+    providers: providersInOrder(undefined).map((provider) => provider.name),
   }
 }
